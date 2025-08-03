@@ -266,6 +266,8 @@ class GPTQProcessor(LoopProcessor):
             dynamic=self.qcfg.dynamic,
             parallel_packing=self.qcfg.parallel_packing,
             pack_dtype=self.qcfg.pack_dtype,
+            streaming_mode=self.qcfg.streaming_pack,
+            checkpoint_path=self.qcfg.checkpoint_path,
         )
 
         # set quantized state

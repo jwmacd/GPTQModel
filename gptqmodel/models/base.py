@@ -755,7 +755,10 @@ class BaseGPTQModel(nn.Module):
                 format=self.quantize_config.format,
                 quant_method=self.quantize_config.quant_method,
                 lm_head_name=self.lm_head,
+                pack_dtype=self.quantize_config.pack_dtype,
                 parallel_packing=self.quantize_config.parallel_packing,
+                streaming_mode=self.quantize_config.streaming_pack,
+                checkpoint_path=self.quantize_config.checkpoint_path,
             )
 
             self.model = model
@@ -1182,6 +1185,8 @@ class BaseGPTQModel(nn.Module):
             dynamic=self.quantize_config.dynamic,
             parallel_packing=self.quantize_config.parallel_packing,
             pack_dtype=self.quantize_config.pack_dtype,
+            streaming_mode=self.quantize_config.streaming_pack,
+            checkpoint_path=self.quantize_config.checkpoint_path,
         )
 
         self.model.config.use_cache = forward_pass_use_cache

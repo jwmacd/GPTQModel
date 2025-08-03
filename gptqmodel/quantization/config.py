@@ -194,6 +194,14 @@ class QuantizeConfig():
     # parallel packing will make ~40% speedup for many models, but may cause OOM in some large models
     # if OOM, can set to False
     parallel_packing: bool = field(default=True)
+    
+    # streaming pack mode for memory-efficient packing of very large models
+    # reduces memory usage from 3x model size to ~1x model size + 3x largest layer
+    streaming_pack: bool = field(default=False)
+    
+    # path to checkpoint files when using streaming_pack mode
+    # can be directory with model files or path to single checkpoint file
+    checkpoint_path: Optional[str] = field(default=None)
 
     # properties that do not directly contributes to quantization or quant inference should be placed in meta
     # i.e. quantizer tool (producer) + version, timestamp, entity who made the quant, etc

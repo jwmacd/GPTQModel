@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import collections
 import functools
+import gc
+import glob
 import hashlib
 import json
 import operator
@@ -26,6 +28,7 @@ import re
 import shutil
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple, Type, Union
@@ -40,6 +43,8 @@ from gptqmodel.nn_modules.qlinear.marlin import MarlinQuantLinear
 from gptqmodel.nn_modules.qlinear.qqq import QQQQuantLinear
 from huggingface_hub import HfApi, hf_hub_download
 from packaging import version
+from safetensors import safe_open
+from safetensors.torch import save_file
 from torch.nn.modules.conv import _ConvNd
 from transformers import PretrainedConfig
 from transformers.pytorch_utils import id_tensor_storage
@@ -607,7 +612,24 @@ def pack_model(
     dynamic=None,
     parallel_packing: bool = True,
     pack_dtype: torch.dtype = None,
+    streaming_mode: bool = False,  # NEW PARAMETER
+    checkpoint_path: str = None,    # NEW PARAMETER
 ):
+    """
+    Pack model with optional streaming mode to minimize memory usage.
+
+    Args:
+        streaming_mode: If True, load weights from disk one layer at a time.
+                       Model must already be on meta device.
+        checkpoint_path: Path to model checkpoint (required if streaming_mode=True)
+
+    Note: When using streaming_mode, the model should be created with:
+          model = AutoModelForCausalLM.from_pretrained(
+              model_path,
+              device_map={"": "meta"},
+              low_cpu_mem_usage=True
+          )
+    """
     qcfg = QuantizeConfig(
         bits=bits,
         group_size=group_size,
@@ -619,9 +641,28 @@ def pack_model(
         pack_dtype=pack_dtype,
     )
 
-    model.to(CPU)
-
-    log.info("Packing model...")
+    if streaming_mode:
+        if not checkpoint_path:
+            raise ValueError("checkpoint_path is required when streaming_mode=True")
+        
+        # Verify model is on meta device
+        param = next(model.parameters(), None)
+        if param is not None and param.device.type != "meta":
+            log.warning(
+                "Model is not on meta device for streaming mode. "
+                "For optimal memory usage, the model should be loaded with "
+                "device_map={'': 'meta'}, low_cpu_mem_usage=True. "
+                "Proceeding with current model state, but memory usage will be higher during initial phase."
+            )
+            # Move model to CPU to free GPU memory at least
+            model.to(CPU)
+        
+        log.info("Packing model in streaming mode...")
+        log.info("Peak memory will be approximately: packed_model_size + 3 * largest_layer_size")
+    else:
+        # Original behavior
+        model.to(CPU)
+        log.info("Packing model...")
 
     modules = find_modules(model)
 
@@ -639,27 +680,38 @@ def pack_model(
 
     assert len(qModules) > 0, f"No quantizeed modules[{quant_linear_cls}] found in the model."
 
-    names = list(qModules.keys())
-    lock = threading.Lock()
-
-    if not has_gil():
-        from device_smi import Device
-        cpu = Device("cpu")
-        max_packers = cpu.count * cpu.cores
+    if streaming_mode:
+        # Force sequential processing in streaming mode
+        _pack_model_streaming(
+            checkpoint_path=checkpoint_path,
+            qModules=qModules,
+            quant_result=quant_result,
+            modules=modules,
+            quant_linear_cls=quant_linear_cls,
+        )
     else:
-        max_packers = 1 # due to gil, there is no point packing with more than 1 thread
+        # Original parallel packing logic
+        names = list(qModules.keys())
+        lock = threading.Lock()
 
-    with ThreadPoolExecutor(max_workers=max_packers) as executor:
-        with log.pb(names).manual() as pb:
-            def wrapper(name):
-                # TODO FIX, thread pool executor does not advance iterator
-                pb.next()
-                pb.title(f"Packing {name}").draw()
-                pack_module(name=name, qModules=qModules, quant_result=quant_result, layers=modules,
-                            quant_linear_cls=quant_linear_cls, lock=lock)
+        if not has_gil():
+            from device_smi import Device
+            cpu = Device("cpu")
+            max_packers = cpu.count * cpu.cores
+        else:
+            max_packers = 1 # due to gil, there is no point packing with more than 1 thread
 
-            for _ in executor.map(wrapper, names):
-                pass
+        with ThreadPoolExecutor(max_workers=max_packers) as executor:
+            with log.pb(names).manual() as pb:
+                def wrapper(name):
+                    # TODO FIX, thread pool executor does not advance iterator
+                    pb.next()
+                    pb.title(f"Packing {name}").draw()
+                    pack_module(name=name, qModules=qModules, quant_result=quant_result, layers=modules,
+                                quant_linear_cls=quant_linear_cls, lock=lock)
+
+                for _ in executor.map(wrapper, names):
+                    pass
 
     log.info("Model packed.")
     return quant_linear_cls
@@ -1116,3 +1168,234 @@ def find_config_seq_len(config_dict, target_keys):
             if found is not None:
                 return found
     return None
+
+
+# ============== Memory-Optimized Streaming Packing Functions ==============
+
+def _pack_model_streaming(
+    checkpoint_path: str,
+    qModules: Dict[str, nn.Module],
+    quant_result: Dict[str, Dict[str, Any]],
+    modules: Dict[str, nn.Module],
+    quant_linear_cls: Type,
+):
+    """Stream pack model from checkpoint files."""
+    
+    # Determine checkpoint type and get file list
+    checkpoint_info = _analyze_checkpoint(checkpoint_path)
+    
+    if checkpoint_info['type'] != 'safetensors':
+        raise NotImplementedError(
+            "Streaming pack currently only supports safetensors format. "
+            "Please convert your checkpoint to safetensors format first."
+        )
+    
+    _pack_model_streaming_safetensors(
+        checkpoint_info=checkpoint_info,
+        qModules=qModules,
+        quant_result=quant_result,
+        modules=modules,
+        quant_linear_cls=quant_linear_cls,
+    )
+
+
+def _analyze_checkpoint(checkpoint_path: str) -> Dict[str, Any]:
+    """Analyze checkpoint structure and return info about files and format (safetensors only)."""
+    result = {
+        'type': 'safetensors',
+        'files': [],
+        'index_data': None,
+        'layer_map': {},
+    }
+    
+    # Check if path is a directory
+    if os.path.isdir(checkpoint_path):
+        # Look for safetensors index
+        index_path = os.path.join(checkpoint_path, "model.safetensors.index.json")
+        if os.path.exists(index_path):
+            with open(index_path, 'r') as f:
+                result['index_data'] = json.load(f)
+            
+            # Build layer to file mapping
+            weight_map = result['index_data'].get('weight_map', {})
+            for key, filename in weight_map.items():
+                if key.endswith('.weight'):
+                    layer_name = key[:-7]  # Remove .weight suffix
+                    full_path = os.path.join(checkpoint_path, filename)
+                    result['layer_map'][layer_name] = full_path
+            
+            # Get unique files
+            unique_files = set(weight_map.values())
+            result['files'] = [os.path.join(checkpoint_path, f) for f in unique_files]
+        else:
+            # Look for single safetensors file
+            safetensors_path = os.path.join(checkpoint_path, "model.safetensors")
+            if os.path.exists(safetensors_path):
+                result['files'] = [safetensors_path]
+                # All layers map to single file
+                result['layer_map'] = None  # Will be handled differently
+            else:
+                raise ValueError(
+                    f"No safetensors files found at {checkpoint_path}. "
+                    "Streaming pack only supports safetensors format."
+                )
+    else:
+        # Single file
+        if checkpoint_path.endswith('.safetensors'):
+            result['files'] = [checkpoint_path]
+        else:
+            raise ValueError(
+                f"File {checkpoint_path} is not a safetensors file. "
+                "Streaming pack only supports safetensors format."
+            )
+    
+    if not result['files']:
+        raise ValueError(f"No safetensors checkpoint files found at {checkpoint_path}")
+    
+    return result
+
+
+def _pack_model_streaming_safetensors(
+    checkpoint_info: Dict[str, Any],
+    qModules: Dict[str, nn.Module],
+    quant_result: Dict[str, Dict[str, Any]],
+    modules: Dict[str, nn.Module],
+    quant_linear_cls: Type,
+):
+    """Stream pack model from safetensors checkpoint."""
+    
+    layer_map = checkpoint_info['layer_map']
+    is_sharded = layer_map is not None
+    
+    # Process layers sequentially
+    with log.pb(list(qModules.keys())).manual() as pb:
+        for name, module in qModules.items():
+            pb.next()
+            pb.title(f"Packing {name}").draw()
+            
+            if is_sharded:
+                # Sharded model - find correct file for this layer
+                checkpoint_file = layer_map.get(name)
+                if not checkpoint_file:
+                    log.warning(f"Layer {name} not found in checkpoint index")
+                    continue
+            else:
+                # Single file model
+                checkpoint_file = checkpoint_info['files'][0]
+            
+            # Open file just for this layer
+            with safe_open(checkpoint_file, framework="pt", device="cpu") as f:
+                try:
+                    _pack_single_module_streaming(
+                        name=name,
+                        module=module,
+                        quant_result=quant_result[name],
+                        checkpoint_handle=f,
+                        quant_linear_cls=quant_linear_cls,
+                        modules=modules,
+                    )
+                except KeyError as e:
+                    log.error(f"Failed to pack layer {name}: {e}")
+                    raise
+            
+            # Force garbage collection after each layer
+            gc.collect()
+
+
+def _pack_single_module_streaming(
+    name: str,
+    module: nn.Module,
+    quant_result: Dict[str, Any],
+    checkpoint_handle,
+    quant_linear_cls: Type,
+    modules: Dict[str, nn.Module],
+):
+    """Pack a single module using streaming weight loading."""
+    
+    # Load weight tensor
+    weight_key = f"{name}.weight"
+    try:
+        # Note: .contiguous() will materialize the full tensor in memory
+        # This is unavoidable as pack() needs writable contiguous memory
+        weight_tensor = checkpoint_handle.get_tensor(weight_key).contiguous()
+    except KeyError:
+        raise KeyError(f"Weight key '{weight_key}' not found in checkpoint")
+    
+    # Load bias if exists
+    bias_key = f"{name}.bias"
+    bias_tensor = None
+    try:
+        # Check if key exists before trying to load
+        if hasattr(checkpoint_handle, 'keys'):
+            if bias_key in checkpoint_handle.keys():
+                bias_tensor = checkpoint_handle.get_tensor(bias_key).contiguous()
+        else:
+            # For torch checkpoints, try to access
+            try:
+                bias_tensor = checkpoint_handle.get_tensor(bias_key).contiguous()
+            except KeyError:
+                pass
+    except Exception:
+        pass  # No bias
+    
+    # Extract quantization parameters
+    scale = quant_result["scale"].to(CPU)
+    zero = quant_result["zero"].to(CPU)
+    g_idx = quant_result.get("g_idx")
+    if g_idx is not None:
+        g_idx = g_idx.to(CPU)
+    
+    # Get original module info if needed
+    layer = modules.get(name)
+    
+    with torch.no_grad():
+        # Create temporary module with loaded weights
+        # Note: Linear weight shape is [out_features, in_features]
+        if isinstance(layer, nn.Linear) or module.__class__.__name__.endswith('Linear'):
+            temp_module = nn.Linear(
+                in_features=weight_tensor.shape[1],
+                out_features=weight_tensor.shape[0],
+                bias=bias_tensor is not None,
+            )
+            temp_module.weight = nn.Parameter(weight_tensor)
+            if bias_tensor is not None:
+                temp_module.bias = nn.Parameter(bias_tensor)
+                
+        elif isinstance(layer, nn.Conv2d):
+            # Conv2d weight shape is [out_channels, in_channels, kernel_h, kernel_w]
+            temp_module = nn.Conv2d(
+                in_channels=weight_tensor.shape[1],
+                out_channels=weight_tensor.shape[0],
+                kernel_size=weight_tensor.shape[2:],
+                bias=bias_tensor is not None,
+            )
+            temp_module.weight = nn.Parameter(weight_tensor)
+            if bias_tensor is not None:
+                temp_module.bias = nn.Parameter(bias_tensor)
+                
+        elif hasattr(transformers.pytorch_utils, 'Conv1D') and isinstance(layer, transformers.pytorch_utils.Conv1D):
+            # Conv1D is special - weight is transposed
+            temp_module = type(layer)(weight_tensor.shape[1], weight_tensor.shape[0])
+            temp_module.weight = nn.Parameter(weight_tensor)
+            if bias_tensor is not None:
+                temp_module.bias = nn.Parameter(bias_tensor)
+        else:
+            raise NotImplementedError(
+                f"Streaming pack not implemented for {type(layer).__name__}"
+            )
+    
+    # Pack using existing logic
+    # Note: This will create additional copies (clone + int32)
+    # Peak memory for this layer: 3 * layer_size
+    module.pack(linear=temp_module, scales=scale, zeros=zero, g_idx=g_idx)
+    
+    # Aggressive memory cleanup
+    del temp_module
+    del weight_tensor
+    if bias_tensor is not None:
+        del bias_tensor
+    del scale, zero
+    if g_idx is not None:
+        del g_idx
+
+
